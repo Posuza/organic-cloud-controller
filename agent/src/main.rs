@@ -20,20 +20,40 @@ async fn run(action:&str,p:&Value)->Result<String,String>{
  _=>Err("unsupported action".into())
  }
 }
-async fn post(client:&reqwest::Client,base:&str,token:&str,route:&str,data:Value)->Result<Value,reqwest::Error>{client.post(format!("{base}/{route}")).bearer_auth(token).json(&data).send().await?.error_for_status()?.json().await}
-#[tokio::main] async fn main()->Result<(),Box<dyn std::error::Error>>{
- let url=env::var("ORGANIC_URL")?;if !url.starts_with("https://"){return Err("HTTPS required".into());}
- let node=env::var("ORGANIC_NODE_ID")?;let token=env::var("ORGANIC_NODE_TOKEN")?;
- let base=format!("{}/api/v1/agent/{}",url.trim_end_matches('/'),node);
- let client=reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
- let mut pending:Option<Value>=None;
- loop{
- if let Some(result)=pending.as_ref(){match post(&client,&base,&token,"result",result.clone()).await{Ok(_)=>pending=None,Err(e)=>eprintln!("result retry: {e}")}}
- if pending.is_none(){
+use futures_util::{SinkExt,StreamExt};
+use tokio_tungstenite::{connect_async,tungstenite::{client::IntoClientRequest,Message}};
+async fn metrics()->Value{
+ let mem=std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+ let load=std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+ let cpu=std::fs::read_to_string("/proc/stat").unwrap_or_default();
+ let net=std::fs::read_to_string("/proc/net/dev").unwrap_or_default();
+ let disk=timeout(Duration::from_secs(3),Command::new("df").args(["-h","/"]).output()).await.ok().and_then(Result::ok).map(|x|String::from_utf8_lossy(&x.stdout).into_owned()).unwrap_or_default();
  let inventory=run("inventory",&json!({})).await.unwrap_or_else(|e|e);
- let mem=std::fs::read_to_string("/proc/meminfo").unwrap_or_default();let load=std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
- let _=post(&client,&base,&token,"heartbeat",json!({"architecture":env::consts::ARCH,"memory":mem.lines().take(3).collect::<Vec<_>>(),"load":load.trim(),"containers":inventory})).await;
- match post(&client,&base,&token,"claim",json!({})).await{Ok(v)=>{let j=&v["job"];if let Some(id)=j["id"].as_str(){let result=run(j["action"].as_str().unwrap_or(""),&j["payload"]).await;pending=Some(match result{Ok(s)=>json!({"id":id,"status":"succeeded","result":s}),Err(e)=>json!({"id":id,"status":"failed","result":e})});}},Err(e)=>eprintln!("claim: {e}")}
- }sleep(Duration::from_secs(30)).await;
+ json!({"architecture":env::consts::ARCH,"memory":mem.lines().take(3).collect::<Vec<_>>(),"load":load.trim(),"cpu_counters":cpu.lines().next(),"network_counters":net,"disk":disk,"containers":inventory})
+}
+#[tokio::main] async fn main()->Result<(),Box<dyn std::error::Error>>{
+ let url=env::var("ORGANIC_URL")?;if !url.starts_with("https://"){return Err("HTTPS required".into())}
+ let node=env::var("ORGANIC_NODE_ID")?;let token=env::var("ORGANIC_NODE_TOKEN")?;
+ let endpoint=format!("wss://{}/api/v1/agent/{}/live",url.trim_start_matches("https://").trim_end_matches('/'),node);
+ let (tx,mut rx)=tokio::sync::mpsc::channel::<Value>(16);
+ let mut pending:Option<Value>=None;let mut busy=false;let mut sampling=false;
+ loop{
+ let mut req=endpoint.as_str().into_client_request()?;req.headers_mut().insert("authorization",format!("Bearer {token}").parse()?);
+ let Ok((mut ws,_))=connect_async(req).await else{sleep(Duration::from_secs(5)).await;continue};
+ if let Some(p)=pending.as_ref(){if ws.send(Message::Text(p.to_string().into())).await.is_err(){continue}}
+ let mut ping=tokio::time::interval(Duration::from_secs(45));ping.tick().await;
+ loop{tokio::select!{
+ _=ping.tick()=>{if ws.send(Message::Text("ping".into())).await.is_err(){break}},
+ Some(out)=rx.recv()=>{if out["type"]=="result"{busy=false;pending=Some(out.clone())}else{sampling=false}if ws.send(Message::Text(out.to_string().into())).await.is_err(){break}},
+ incoming=ws.next()=>{let Some(Ok(msg))=incoming else{break};match msg{
+ Message::Text(t)=>{if t.as_str()=="pong"{continue}let Ok(m)=serde_json::from_str::<Value>(t.as_str())else{continue};match m["type"].as_str().unwrap_or(""){
+ "sample" if !sampling=>{sampling=true;let tx=tx.clone();let viewer=m["viewer"].clone();tokio::spawn(async move{let _=tx.send(json!({"type":"metrics","viewer":viewer,"metrics":metrics().await})).await;});}
+ "job" if !busy&&pending.is_none()=>{busy=true;let tx=tx.clone();tokio::spawn(async move{let result=run(m["action"].as_str().unwrap_or(""),&m["payload"]).await;let out=match result{Ok(s)=>json!({"type":"result","id":m["id"],"status":"succeeded","result":s}),Err(e)=>json!({"type":"result","id":m["id"],"status":"failed","result":e})};let _=tx.send(out).await;});}
+ "ack"=>{if pending.as_ref().map(|p|&p["id"])==Some(&m["id"]){pending=None}}
+ _=>{}
+ }}
+ Message::Close(_)=>break,Message::Ping(v)=>{if ws.send(Message::Pong(v)).await.is_err(){break}},_=>{}
+ }}}
+ }sleep(Duration::from_secs(5)).await;
  }
 }
