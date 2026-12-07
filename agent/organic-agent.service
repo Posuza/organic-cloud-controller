@@ -1,0 +1,14 @@
+[Unit]
+Description=Organic Cloud Agent
+After=network-online.target docker.service
+Wants=network-online.target
+[Service]
+User=organic-agent
+SupplementaryGroups=docker
+EnvironmentFile=/etc/organic-agent.env
+ExecStart=/usr/local/bin/organic-agent
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+[Install]
+WantedBy=multi-user.target
